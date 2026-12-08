@@ -1,19 +1,22 @@
 services:
   - type: web
-name: planning-poker
-runtime: node
-region: oregon
-plan: free
-buildCommand: |
-  npm --prefix client install
-  npm --prefix client run build
-  npm --prefix server install --omit=dev
-startCommand: node server/server.js
-envVars:
-  - key: NODE_VERSION
-value: 20
-  - key: NODE_ENV
-value: production
-  - key: CORS_ORIGIN
-value: "*"
-healthCheckPath: /health
+    name: planning-poker
+    runtime: node
+    region: oregon
+    plan: free
+    buildCommand: |
+      npm --prefix client install
+      npm --prefix client run build
+      npm --prefix server install --omit=dev
+    startCommand: node server/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ORIGIN
+        value: "*"
+      # Optional: connection string of a Render Key Value / Redis instance to persist rooms
+      - key: REDIS_URL
+        sync: false

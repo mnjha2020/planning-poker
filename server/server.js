@@ -7,7 +7,8 @@ import { nanoid } from 'nanoid';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { createStore } from './store.js';
 
 dotenv.config();
 
@@ -38,6 +39,30 @@ const ROOM_SWEEP_MS = Number(process.env.ROOM_SWEEP_MS || 5 * 60 * 1000);
 // For multi-instance use Redis + adapter (not shown here)
 const DEFAULT_DECK = ['0','1','2','3','5','8','13','21','34','55','?','☕'];
 const rooms = new Map();
+
+// Optional Redis mirror of `rooms` (REDIS_URL). Falls back to memory-only if unavailable.
+let store;
+try {
+  store = await createStore({ redisUrl: process.env.REDIS_URL, ttlMs: ROOM_TTL_MS });
+} catch (err) {
+  console.error('Redis unavailable, continuing without persistence:', err.message);
+  store = await createStore({});
+}
+const persistTimers = new Map();
+// Debounced so bursts of events (e.g. everyone voting) cause one write.
+function persistRoom(room) {
+  if (!store.persistent || persistTimers.has(room.id)) return;
+  persistTimers.set(room.id, setTimeout(() => {
+    persistTimers.delete(room.id);
+    if (!rooms.has(room.id)) return;
+    store.save(room).catch(err => console.error('persist failed', room.id, err.message));
+  }, 250));
+}
+// Emit the public state to the room and mirror it to the store.
+function broadcastState(room) {
+  io.to(room.id).emit('room_state', roomStatePublic(room));
+  persistRoom(room);
+}
 // Max story/ticket text (enough for a pasted Rally description)
 const STORY_MAX = 5000;
 //room logger
@@ -65,6 +90,7 @@ function createRoom({ deck = DEFAULT_DECK } = {}) {
     lastActivity: Date.now()
   };
   rooms.set(id, room);
+  persistRoom(room);
   logRoom(id, 'Room created', { deckSize: deck.length });
   return room;
 }
@@ -146,10 +172,36 @@ app.post('/api/rooms', (req, res) => {
 
 app.get('/health', (_, res) => res.json({ ok: true }));
 
+// Remove a user after the reconnect grace period unless they come back.
+function scheduleRemoval(roomId, cid) {
+  const timerKey = `${roomId}:${cid}`;
+  // avoid scheduling multiple timers
+  if (removalTimers.has(timerKey)) return;
+  logRoom(roomId, `No sockets left for ${cid}, scheduling removal in ${RECONNECT_GRACE_MS}ms`);
+  const t = setTimeout(() => {
+    removalTimers.delete(timerKey);
+    // ensure user still exists and has no sockets
+    const r = getRoom(roomId);
+    if (!r || !r.users[cid] || r.users[cid].sockets.size !== 0) return;
+    const wasHost = !!r.users[cid].host;
+    delete r.users[cid];
+    logRoom(roomId, `Removed user ${cid} after grace period`);
+    if (wasHost) {
+      const remaining = Object.entries(r.users);
+      const next = remaining.find(([, u]) => !u.spectator) || remaining[0];
+      if (next) {
+        setHost(r, next[0]);
+        logRoom(roomId, `Host left; promoted ${next[0]}`);
+      }
+    }
+    broadcastState(r);
+  }, RECONNECT_GRACE_MS);
+  removalTimers.set(timerKey, t);
+}
+
 // --- Socket handlers ---
 io.on('connection', (socket) => {
   // current room id for this socket (optional convenience)
-  let currentRoomId = null;
 
   socket.on('join_room', ({ roomId, name, asSpectator, clientId, hostToken } = {}, ack) => {
     const room = getRoom(roomId);
@@ -182,7 +234,6 @@ io.on('connection', (socket) => {
 
     // join the socket to the room
     socket.join(roomId);
-    currentRoomId = roomId;
 
     // create or update stable user entry
     let createdNew = false;
@@ -207,7 +258,7 @@ io.on('connection', (socket) => {
     if (createdNew) {
       room.revealed = false;
     }
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
     ack?.({ ok: true, room: roomStatePublic(room), clientId: cid });
   });
 
@@ -216,16 +267,17 @@ io.on('connection', (socket) => {
     if (!room) return ack?.({ ok: false });
     if (!isHostSocket(room, socket)) return ack?.({ ok: false, error: 'NOT_HOST' });
     room.story = String(story || '').slice(0, STORY_MAX);
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
     ack?.({ ok: true });
   });
 
-  socket.on('set_deck', ({ roomId, deck } = {}) => {
+  socket.on('set_deck', ({ roomId, deck } = {}, ack) => {
     const room = getRoom(roomId);
-    if (!room || !Array.isArray(deck) || !deck.length) return;
-    if (!isHostSocket(room, socket)) return;
+    if (!room || !Array.isArray(deck) || !deck.length) return ack?.({ ok: false });
+    if (!isHostSocket(room, socket)) return ack?.({ ok: false, error: 'NOT_HOST' });
     room.deck = deck.map(String);
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
+    ack?.({ ok: true });
   });
 
   socket.on('cast_vote', ({ roomId, value } = {}, ack) => {
@@ -236,7 +288,7 @@ io.on('connection', (socket) => {
 
     // optionally disallow voting after reveal - currently allowed and will update results
     room.users[cid].vote = String(value);
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
 
     // if results are already revealed, recompute and re-send them
     if (room.revealed) {
@@ -252,7 +304,7 @@ io.on('connection', (socket) => {
     if (!isHostSocket(room, socket)) return ack?.({ ok: false, error: 'NOT_HOST' });
     room.revealed = true;
     io.to(roomId).emit('reveal_result', computeRevealPayload(room));
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
     ack?.({ ok: true });
   });
 
@@ -263,7 +315,7 @@ io.on('connection', (socket) => {
     room.revealed = false;
     if (clearStory) room.story = '';
     Object.values(room.users).forEach(u => u.vote = null);
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
     ack?.({ ok: true });
   });
 
@@ -277,7 +329,7 @@ io.on('connection', (socket) => {
     setHost(room, targetId);
     room.hostToken = null;
     logRoom(roomId, `Host transferred ${cid} -> ${targetId}`);
-    io.to(roomId).emit('room_state', roomStatePublic(room));
+    broadcastState(room);
     ack?.({ ok: true });
   });
 
@@ -303,40 +355,16 @@ io.on('connection', (socket) => {
 
     if (!cid) return;
     // remove socket from any room user mapping(s)
-    // if we tracked currentRoomId above, use it; otherwise search all rooms (cheap here)
+    // find every room this client is in (cheap at this scale)
     for (const [roomId, room] of rooms.entries()) {
       if (room.users[cid]) {
         room.users[cid].sockets.delete(socket.id);
         // if no sockets left, schedule removal after grace period instead of immediate deletion
         if (room.users[cid].sockets.size === 0) {
-          const timerKey = `${roomId}:${cid}`;
-          // avoid scheduling multiple timers
-          if (!removalTimers.has(timerKey)) {
-            logRoom(roomId, `No sockets left for ${cid}, scheduling removal in ${RECONNECT_GRACE_MS}ms`);
-            const t = setTimeout(() => {
-              // ensure user still exists and has no sockets
-              const r = getRoom(roomId);
-              if (r && r.users[cid] && r.users[cid].sockets.size === 0) {
-                const wasHost = !!r.users[cid].host;
-                delete r.users[cid];
-                logRoom(roomId, `Removed user ${cid} after grace period`);
-                if (wasHost) {
-                  const remaining = Object.entries(r.users);
-                  const next = remaining.find(([, u]) => !u.spectator) || remaining[0];
-                  if (next) {
-                    setHost(r, next[0]);
-                    logRoom(roomId, `Host left; promoted ${next[0]}`);
-                  }
-                }
-                io.to(roomId).emit('room_state', roomStatePublic(r));
-              }
-              removalTimers.delete(timerKey);
-            }, RECONNECT_GRACE_MS);
-            removalTimers.set(timerKey, t);
-          }
+          scheduleRemoval(roomId, cid);
         } else {
           // still has sockets; update immediately
-          io.to(roomId).emit('room_state', roomStatePublic(room));
+          broadcastState(room);
         }
       }
     }
@@ -355,6 +383,9 @@ setInterval(() => {
       removalTimers.delete(key);
     }
     rooms.delete(roomId);
+    clearTimeout(persistTimers.get(roomId));
+    persistTimers.delete(roomId);
+    store.remove(roomId).catch(err => console.error('store remove failed', roomId, err.message));
     logRoom(roomId, 'Room expired (idle, nobody connected)');
   }
 }, ROOM_SWEEP_MS).unref();
@@ -364,6 +395,23 @@ const CLIENT_DIST = path.join(__dirname, '..', 'client', 'dist');
 app.use(express.static(CLIENT_DIST));
 app.get('*', (_, res) => res.sendFile(path.join(CLIENT_DIST, 'index.html')));
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server listening on http://0.0.0.0:${PORT}`);
-});
+// Restore persisted rooms. Their users have no sockets yet, so give each the normal
+// reconnect grace period; anyone who comes back (same clientId) keeps their seat and vote.
+for (const room of await store.loadAll()) {
+  rooms.set(room.id, room);
+  for (const cid of Object.keys(room.users)) scheduleRemoval(room.id, cid);
+  logRoom(room.id, 'Room restored from store', { users: Object.keys(room.users).length });
+}
+
+export function start(port = PORT) {
+  return new Promise(resolve => server.listen(port, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${server.address().port}`);
+    resolve(server);
+  }));
+}
+export { server, io, rooms };
+
+// Only listen when run directly (tests import this module and call start(0)).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await start();
+}
