@@ -35,7 +35,7 @@ const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 60000);
 // For multi-instance use Redis + adapter (not shown here)
 const DEFAULT_DECK = ['0','1','2','3','5','8','13','21','34','55','?','☕'];
 const rooms = new Map();
-// Max story/ticket text (enough for a pasted Jira description)
+// Max story/ticket text (enough for a pasted Rally description)
 const STORY_MAX = 5000;
 //room logger
 function logRoom(roomId, message, extra = {}) {

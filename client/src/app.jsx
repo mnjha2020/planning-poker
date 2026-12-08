@@ -433,7 +433,7 @@ export default function App() {
                     className="field story-input"
                     rows={1}
                     maxLength={STORY_MAX}
-                    placeholder="Story / ticket — paste the Jira description here (optional)"
+                    placeholder="Story / ticket — paste the Rally description here (optional)"
                     aria-label="Story"
                     value={story}
                     onChange={e => { setStory(e.target.value); markStoryDirty(true); }}
