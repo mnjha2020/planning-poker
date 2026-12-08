@@ -220,9 +220,11 @@ export default function App() {
     });
   };
   const updateStory = () => {
-    socket.emit('set_story', { roomId, story });
-    markStoryDirty(false);
-    showToast('Story updated');
+    if (!isHost) return;
+    socket.emit('set_story', { roomId, story }, (ack) => {
+      if (ack?.ok) { markStoryDirty(false); showToast('Story updated'); }
+      else notHostToast(ack);
+    });
   };
   const copyInvite = async () => {
     const link = `${window.location.origin}${window.location.pathname}#${encodeURIComponent(roomId)}`;
@@ -288,7 +290,12 @@ export default function App() {
     const modes = dist.filter(([, c]) => c === topCount).map(([v]) => v);
     const nums = cast.map(parseFloat).filter(Number.isFinite);
     const avg = revealResult.average;
+    const sorted = [...nums].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const median = !sorted.length ? null
+      : sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     return {
+      median: median === null ? null : Math.round(median * 10) / 10,
       total: cast.length,
       numCount: nums.length,
       dist,
@@ -433,8 +440,9 @@ export default function App() {
                     className="field story-input"
                     rows={1}
                     maxLength={STORY_MAX}
-                    placeholder="Story / ticket — paste the Rally description here (optional)"
+                    placeholder={isHost ? 'Story / ticket — paste the Rally description here (optional)' : 'Waiting for the host to set the story…'}
                     aria-label="Story"
+                    readOnly={!isHost}
                     value={story}
                     onChange={e => { setStory(e.target.value); markStoryDirty(true); }}
                     onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); updateStory(); } }}
@@ -446,7 +454,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                <button className="btn" onClick={updateStory}>Set</button>
+                {isHost && <button className="btn" onClick={updateStory}>Set</button>}
               </div>
             </div>
 
@@ -481,6 +489,7 @@ export default function App() {
                     <div className="panel">
                       <div className="stat-row">
                         <div className="stat"><b>{summary.modes.join(' / ')}</b><span>{summary.modes.length > 1 ? 'Most votes (tie)' : 'Most votes'}</span></div>
+                        <div className="stat"><b>{summary.median ?? '–'}</b><span>Median</span></div>
                         <div className="stat"><b>{summary.average ?? '–'}</b><span>Average</span></div>
                         <div className="stat"><b>{summary.min !== null ? `${summary.min}–${summary.max}` : '–'}</b><span>Range</span></div>
                       </div>

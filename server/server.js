@@ -30,6 +30,9 @@ const io = new SocketIOServer(server, {
 const PORT = process.env.PORT || 4000;
 // Grace period (ms) to allow clients to reconnect before removing them from the room
 const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 60000);
+// Rooms with nobody connected are deleted after this much inactivity (default 2h)
+const ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 2 * 60 * 60 * 1000);
+const ROOM_SWEEP_MS = Number(process.env.ROOM_SWEEP_MS || 5 * 60 * 1000);
 
 // --- In-memory room store (single-instance) ---
 // For multi-instance use Redis + adapter (not shown here)
@@ -58,13 +61,19 @@ function createRoom({ deck = DEFAULT_DECK } = {}) {
     // Secret handed only to the creator. Presenting it on join is the only way to
     // become host; it is invalidated when the host role is transferred.
     hostToken: nanoid(24),
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    lastActivity: Date.now()
   };
   rooms.set(id, room);
   logRoom(id, 'Room created', { deckSize: deck.length });
   return room;
 }
-function getRoom(roomId) { return rooms.get(roomId); }
+// Every socket event looks the room up here, so this doubles as an activity touch.
+function getRoom(roomId) {
+  const room = rooms.get(roomId);
+  if (room) room.lastActivity = Date.now();
+  return room;
+}
 
 function tokenMatches(given, expected) {
   if (typeof given !== 'string' || typeof expected !== 'string') return false;
@@ -202,11 +211,13 @@ io.on('connection', (socket) => {
     ack?.({ ok: true, room: roomStatePublic(room), clientId: cid });
   });
 
-  socket.on('set_story', ({ roomId, story } = {}) => {
+  socket.on('set_story', ({ roomId, story } = {}, ack) => {
     const room = getRoom(roomId);
-    if (!room) return;
+    if (!room) return ack?.({ ok: false });
+    if (!isHostSocket(room, socket)) return ack?.({ ok: false, error: 'NOT_HOST' });
     room.story = String(story || '').slice(0, STORY_MAX);
     io.to(roomId).emit('room_state', roomStatePublic(room));
+    ack?.({ ok: true });
   });
 
   socket.on('set_deck', ({ roomId, deck } = {}) => {
@@ -331,6 +342,22 @@ io.on('connection', (socket) => {
     }
   });
 });
+
+// --- Room expiry: drop abandoned rooms so the Map doesn't grow forever ---
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of rooms.entries()) {
+    const connected = Object.values(room.users).some(u => u.sockets.size > 0);
+    if (connected || now - room.lastActivity < ROOM_TTL_MS) continue;
+    for (const cid of Object.keys(room.users)) {
+      const key = `${roomId}:${cid}`;
+      clearTimeout(removalTimers.get(key));
+      removalTimers.delete(key);
+    }
+    rooms.delete(roomId);
+    logRoom(roomId, 'Room expired (idle, nobody connected)');
+  }
+}, ROOM_SWEEP_MS).unref();
 
 // --- Serve built client (single-port prod) ---
 const CLIENT_DIST = path.join(__dirname, '..', 'client', 'dist');
